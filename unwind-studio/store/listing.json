@@ -19,5 +19,6 @@
     "contactEmail": "davide@advanta-ai.com",
     "contactPhone": "+19788338939",
     "notes": "Unwind with Ma Dukes is a single-player relaxation app with jigsaw puzzles, paint-by-number and hidden-object scenes. No account or login is needed. From Home, tap Puzzle, Paint or Find, pick a picture and tap Start. \"Make your own\" on Home lets the player choose a photo from their library or camera and turns it into the same three activities; the photo is processed and stored only on the device and is never uploaded. All built-in artwork is original and was created for this app. The app has no ads, no in-app purchases, no third-party SDKs for analytics or advertising, and collects no data; progress is stored only on the device."
-  }
+  },
+  "ageRating": {}
 }
