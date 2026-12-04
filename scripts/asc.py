@@ -273,7 +273,11 @@ def upload_screens(loc_id, display_type, files):
 
 
 def prepare():
-    L = json.load(open('store/listing.json'))
+    # ASC_STORE_DIR picks the app's listing folder (store/ for D's Cannon Blast, unwind-studio/store for Ma Dukes)
+    store = os.environ.get('ASC_STORE_DIR', '').strip() or 'store'
+    L = json.load(open(f'{store}/listing.json'))
+    cats = L.get('categories') or ['GAMES', 'GAMES_ACTION', 'GAMES_CASUAL']
+    print('Listing:', L['name'], 'from', store)
     ok = {}
     # 1. app-level settings
     ok['content rights'] = call('PATCH', f'/apps/{APP_ID}', {'data': {'type': 'apps', 'id': APP_ID,
@@ -301,7 +305,7 @@ def prepare():
     iid = info['id']
     cat = lambda c: {'data': {'type': 'appCategories', 'id': c}}
     ok['category'] = call('PATCH', f'/appInfos/{iid}', {'data': {'type': 'appInfos', 'id': iid, 'relationships': {
-        'primaryCategory': cat('GAMES'), 'primarySubcategoryOne': cat('GAMES_ACTION'), 'primarySubcategoryTwo': cat('GAMES_CASUAL')}}}) is not None
+        'primaryCategory': cat(cats[0]), 'primarySubcategoryOne': cat(cats[1]), 'primarySubcategoryTwo': cat(cats[2])}}}) is not None
     for il in (call('GET', f'/appInfos/{iid}/appInfoLocalizations') or {'data': []})['data']:
         ok['subtitle/privacy URL'] = call('PATCH', f"/appInfoLocalizations/{il['id']}", {'data': {'type': 'appInfoLocalizations', 'id': il['id'],
             'attributes': {'name': L['name'], 'subtitle': L['subtitle'], 'privacyPolicyUrl': L['privacyPolicyUrl']}}}) is not None
@@ -346,8 +350,8 @@ def prepare():
             'attributes': {'availableInNewTerritories': True}, 'relationships': {'app': {'data': {'type': 'apps', 'id': APP_ID}},
             'territoryAvailabilities': {'data': [{'type': 'territoryAvailabilities', 'id': i['id']} for i in inc]}}}, 'included': inc}) is not None
     # 6. screenshots
-    iphone = [f'store/screenshot-{i}.png' for i in range(1, 7)]
-    ipad = [f'store/ipad-screenshot-{i}.png' for i in range(1, 7)]
+    iphone = [f'{store}/screenshot-{i}.png' for i in range(1, 7)]
+    ipad = [f'{store}/ipad-screenshot-{i}.png' for i in range(1, 7)]
     ok['iPhone screenshots'] = upload_screens(loc['id'], 'APP_IPHONE_67', iphone) or upload_screens(loc['id'], 'APP_IPHONE_69', iphone)
     ok['iPad screenshots'] = upload_screens(loc['id'], 'APP_IPAD_PRO_3GEN_129', ipad)
     # 7. newest processed build
@@ -366,10 +370,11 @@ def prepare():
         ok['review contact'] = call('POST', '/appStoreReviewDetails', {'data': {'type': 'appStoreReviewDetails', 'attributes': R,
             'relationships': {'appStoreVersion': {'data': {'type': 'appStoreVersions', 'id': vid}}}}}) is not None
     print('Review phone set:', bool(L['review'].get('contactPhone')))
-    # 9. Game Center on this version
-    gcv = call('POST', '/gameCenterAppVersions', {'data': {'type': 'gameCenterAppVersions', 'relationships': {
+    # 9. Game Center on this version (only for apps that use it)
+    gcv = L.get('gameCenter', True) and call('POST', '/gameCenterAppVersions', {'data': {'type': 'gameCenterAppVersions', 'relationships': {
         'appStoreVersion': {'data': {'type': 'appStoreVersions', 'id': vid}}}}})
-    print('Game Center app version:', 'created' if gcv else 'not created (may already exist)')
+    if L.get('gameCenter', True):
+        print('Game Center app version:', 'created' if gcv else 'not created (may already exist)')
     print('\n==== READINESS ====')
     for k, v in ok.items():
         print(('OK   ' if v else 'FAIL ') + k)

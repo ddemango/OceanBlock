@@ -27,4 +27,5 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_BUNDLE_ID: ${{ inputs.bundle_id }}
+          ASC_STORE_DIR: ${{ inputs.bundle_id == 'com.unwindstudio.app' && 'unwind-studio/store' || 'store' }}
         run: python scripts/asc.py "${{ inputs.action }}" "${{ inputs.emails }}"
