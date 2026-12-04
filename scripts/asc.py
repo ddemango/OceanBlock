@@ -315,7 +315,7 @@ def prepare():
         print('Age rating fields:', sorted(ard['data']['attributes'].keys()))
         attrs = {}
         for k, v in ard['data']['attributes'].items():
-            if k in ('kidsAgeBand', 'ageRatingOverride', 'ageRatingOverrideV2', 'koreaAgeRatingOverride', 'developerAgeRatingInfoUrl'):
+            if k in ('kidsAgeBand', 'ageRatingOverride', 'ageRatingOverrideV2', 'koreaAgeRatingOverride', 'developerAgeRatingInfoUrl', 'gracRatingClassificationNumber'):
                 continue
             if isinstance(v, bool) or k in ('gambling', 'unrestrictedWebAccess', 'lootBox', 'messagingAndChat', 'parentalControls',
                                             'ageAssurance', 'userGeneratedContent', 'advertising', 'healthOrWellnessTopics', 'seventeenPlus'):
@@ -324,7 +324,7 @@ def prepare():
                 attrs[k] = 'NONE'
         r = call('PATCH', f'/ageRatingDeclarations/{aid}', {'data': {'type': 'ageRatingDeclarations', 'id': aid, 'attributes': attrs}})
         if r is None:  # set fields one at a time so one unknown field can't block the rest
-            r = all(call('PATCH', f'/ageRatingDeclarations/{aid}', {'data': {'type': 'ageRatingDeclarations', 'id': aid, 'attributes': {k: v}}}) is not None for k, v in attrs.items())
+            r = all([call('PATCH', f'/ageRatingDeclarations/{aid}', {'data': {'type': 'ageRatingDeclarations', 'id': aid, 'attributes': {k: v}}}) is not None for k, v in attrs.items()])
         ok['age rating 4+'] = bool(r)
     # 4. price: free
     existing = call('GET', f'/apps/{APP_ID}/appPriceSchedule')
