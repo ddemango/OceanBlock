@@ -12,6 +12,9 @@
       "bundleIdentifier": "com.tidebreaker.game",
       "supportsTablet": true,
       "requireFullScreen": true,
+      "entitlements": {
+        "com.apple.developer.game-center": true
+      },
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "UIStatusBarHidden": true,
