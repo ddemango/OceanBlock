@@ -7,6 +7,7 @@ Actions:
   invite       - resend TestFlight invitations
   gamecenter   - enable Game Center and create the Daily Challenge leaderboard
   rename       - set the App Store name (passed in the second argument)
+  gc-off       - switch Game Center off on the version being submitted
   gc-profile   - enable Game Center on the bundle ID and create an App Store profile that includes it
   prepare      - fill in version 1.0 for App Store review from store/listing.json + store/*.png
 """
@@ -364,6 +365,24 @@ def gc_profile():
     print('PROFILE_B64_END')
 
 
+def gc_off():
+    versions = (call('GET', f'/apps/{APP_ID}/appStoreVersions?filter[platform]=IOS&limit=10') or {'data': []})['data']
+    for v in versions:
+        st = v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')
+        if st not in EDITABLE:
+            continue
+        g = call('GET', f"/appStoreVersions/{v['id']}/gameCenterAppVersion")
+        if not g or not g.get('data'):
+            print('Version', v['attributes']['versionString'], 'has no Game Center'); continue
+        gid = g['data']['id']
+        print('Game Center app version', gid, g['data']['attributes'])
+        r = call('PATCH', f'/gameCenterAppVersions/{gid}', {'data': {'type': 'gameCenterAppVersions', 'id': gid, 'attributes': {'enabled': False}}})
+        print('Disabled' if r else 'PATCH failed, trying DELETE')
+        if not r:
+            st2, body = call_raw('DELETE', f'/gameCenterAppVersions/{gid}')
+            print('DELETE ->', st2, json.dumps(body)[:300])
+
+
 if __name__ == '__main__':
     action = sys.argv[1] if len(sys.argv) > 1 else 'status'
     if action == 'add-testers':
@@ -376,6 +395,8 @@ if __name__ == '__main__':
         rename(sys.argv[2])
     if action == 'prepare':
         prepare()
+    if action == 'gc-off':
+        gc_off()
     if action == 'gc-profile':
         gc_profile()
     status()
