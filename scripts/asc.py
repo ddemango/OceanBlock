@@ -318,6 +318,8 @@ def prepare():
     R['demoAccountRequired'] = False
     det = call('GET', f'/appStoreVersions/{vid}/appStoreReviewDetail')
     if det and det.get('data'):
+        da = det['data']['attributes']
+        print('Review contact on file:', da.get('contactFirstName'), da.get('contactLastName'), da.get('contactEmail'), 'phone set' if da.get('contactPhone') else 'NO PHONE')
         ok['review contact'] = call('PATCH', f"/appStoreReviewDetails/{det['data']['id']}", {'data': {'type': 'appStoreReviewDetails',
             'id': det['data']['id'], 'attributes': R}}) is not None
     else:
