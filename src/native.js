@@ -36,7 +36,7 @@ export function nativeVibrate(pattern) {
 // Apple Game Center (only inside the iOS app). Daily-challenge leaderboard.
 export const LEADERBOARD_DAILY = 'tidebreaker.daily';
 export const gameCenter = {
-  available: !!rnBridge,
+  available: false, // leaderboard comes back in a later update
   submit(score) {
     if (rnBridge) rnBridge.postMessage(JSON.stringify({ type: 'gc-score', leaderboard: LEADERBOARD_DAILY, score: Math.round(score) }));
   },

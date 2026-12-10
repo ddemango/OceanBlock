@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: status | add-testers | invite | gamecenter | register-app | rename | prepare | gc-profile
+        description: status | add-testers | invite | gamecenter | rename | prepare | gc-profile | gc-off
         default: status
       bundle_id:
-        description: Leave empty for Tidebreaker, or com.unwindstudio.app for Unwind with Ma Dukes
+        description: Leave empty for Tidebreaker, or com.unwindstudio.app for Unwind with Ma Dukes (which also has the register-app action)
         default: ''
       emails:
         description: Comma-separated tester emails (add-testers) or the new app name (rename)
