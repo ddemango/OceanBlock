@@ -6,10 +6,11 @@ import * as Haptics from 'expo-haptics';
 import gameHtml from './game-html';
 import * as GameCenter from './modules/tidebreaker-gamecenter';
 
+// Game Center is switched off for version 1.0 (the leaderboard returns in an update).
+const GAME_CENTER_ON = false;
+
 // The whole game is bundled as one offline HTML page and run full-screen in a WebView.
 export default function App() {
-  // Game Center is switched off for version 1.0 (the leaderboard returns in an update).
-  const GAME_CENTER_ON = false;
   useEffect(() => {
     if (GAME_CENTER_ON) GameCenter.authenticate();
   }, []);
