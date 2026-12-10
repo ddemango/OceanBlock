@@ -7,6 +7,7 @@ Actions:
   invite       - resend TestFlight invitations
   gamecenter   - enable Game Center and create the Daily Challenge leaderboard
   rename       - set the App Store name (passed in the second argument)
+  gc-profile   - enable Game Center on the bundle ID and create an App Store profile that includes it
   prepare      - fill in version 1.0 for App Store review from store/listing.json + store/*.png
 """
 import hashlib, json, os, sys, time, urllib.request, urllib.error
@@ -404,6 +405,38 @@ def prepare():
         print(('OK   ' if v else 'FAIL ') + k)
 
 
+def gc_profile():
+    bid = (call('GET', '/bundleIds?filter[identifier]=com.tidebreaker.game&limit=5') or {'data': []})['data']
+    bid = next((b for b in bid if b['attributes']['identifier'] == 'com.tidebreaker.game'), None)
+    if not bid:
+        print('!! bundle id not found'); return
+    print('Bundle ID', bid['id'])
+    caps = (call('GET', f"/bundleIds/{bid['id']}/bundleIdCapabilities") or {'data': []})['data']
+    print('Capabilities:', [c['attributes']['capabilityType'] for c in caps])
+    if not any(c['attributes']['capabilityType'] == 'GAME_CENTER' for c in caps):
+        r = call('POST', '/bundleIdCapabilities', {'data': {'type': 'bundleIdCapabilities', 'attributes': {'capabilityType': 'GAME_CENTER'},
+                 'relationships': {'bundleId': {'data': {'type': 'bundleIds', 'id': bid['id']}}}}})
+        print('Game Center capability:', 'enabled' if r else 'FAILED')
+    certs = (call('GET', '/certificates?limit=50') or {'data': []})['data']
+    for c in certs:
+        print('cert', c['attributes'].get('certificateType'), c['attributes'].get('serialNumber'), c['attributes'].get('expirationDate'))
+    cert = next((c for c in certs if (c['attributes'].get('serialNumber') or '').upper().startswith('7DF6BF0C')), None)
+    if not cert:
+        print('!! distribution certificate not found'); return
+    r = call('POST', '/profiles', {'data': {'type': 'profiles', 'attributes': {'name': f"DsCannonBlast App Store GC {int(time.time())}", 'profileType': 'IOS_APP_STORE'},
+             'relationships': {'bundleId': {'data': {'type': 'bundleIds', 'id': bid['id']}},
+                               'certificates': {'data': [{'type': 'certificates', 'id': cert['id']}]}}}})
+    if not r:
+        return
+    a = r['data']['attributes']
+    print('Created profile', r['data']['id'], a.get('name'), a.get('expirationDate'))
+    print('PROFILE_B64_BEGIN')
+    content = a['profileContent']
+    for i in range(0, len(content), 4000):
+        print('P:' + content[i:i + 4000])
+    print('PROFILE_B64_END')
+
+
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'preflight':
         sys.exit(0 if preflight(os.environ.get('ASC_BUNDLE_ID', '').strip()) else 1)
@@ -423,4 +456,6 @@ if __name__ == '__main__':
         rename(sys.argv[2])
     if action == 'prepare':
         prepare()
+    if action == 'gc-profile':
+        gc_profile()
     status()
