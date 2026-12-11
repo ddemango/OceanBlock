@@ -7,6 +7,7 @@ Actions:
   invite       - resend TestFlight invitations
   gamecenter   - enable Game Center and create the Daily Challenge leaderboard
   rename       - set the App Store name (passed in the second argument)
+  notes        - update only the App Review notes from store/listing.json
   submit       - submit the prepared version for App Store review
   gc-off       - switch Game Center off on the version being submitted
   gc-profile   - enable Game Center on the bundle ID and create an App Store profile that includes it
@@ -424,6 +425,17 @@ def submit():
     print('SUBMITTED FOR REVIEW. state =', body['data']['attributes'].get('state'))
 
 
+def notes():
+    L = json.load(open('store/listing.json'))
+    versions = (call('GET', f'/apps/{APP_ID}/appStoreVersions?filter[platform]=IOS&limit=10') or {'data': []})['data']
+    for v in versions:
+        det = call('GET', f"/appStoreVersions/{v['id']}/appStoreReviewDetail")
+        if det and det.get('data'):
+            r = call('PATCH', f"/appStoreReviewDetails/{det['data']['id']}", {'data': {'type': 'appStoreReviewDetails',
+                     'id': det['data']['id'], 'attributes': {'notes': L['review']['notes']}}})
+            print('Version', v['attributes']['versionString'], v['attributes'].get('appStoreState'), '- review notes', 'UPDATED' if r else 'FAILED')
+
+
 if __name__ == '__main__':
     action = sys.argv[1] if len(sys.argv) > 1 else 'status'
     if action == 'add-testers':
@@ -436,6 +448,8 @@ if __name__ == '__main__':
         rename(sys.argv[2])
     if action == 'prepare':
         prepare()
+    if action == 'notes':
+        notes()
     if action == 'submit':
         submit()
     if action == 'gc-off':
