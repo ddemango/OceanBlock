@@ -163,6 +163,73 @@ def gamecenter():
     print('Added English name' if loc else 'Localization failed')
 
 
+def register_app(bundle, name):
+    """Register the bundle id and try to create the App Store Connect app record."""
+    found = call('GET', f'/bundleIds?filter[identifier]={bundle}&limit=5') or {'data': []}
+    match = [b for b in found['data'] if b['attributes']['identifier'] == bundle]
+    if match:
+        bid = match[0]['id']
+        print('Bundle id already registered:', bundle)
+    else:
+        r = call('POST', '/bundleIds', {'data': {'type': 'bundleIds', 'attributes': {
+            'identifier': bundle, 'name': name, 'platform': 'IOS'}}})
+        if not r:
+            print('Could not register the bundle id.')
+            return False
+        bid = r['data']['id']
+        print('Registered bundle id:', bundle)
+    apps = call('GET', f'/apps?filter[bundleId]={bundle}&limit=1') or {'data': []}
+    if apps['data']:
+        print('App record already exists:', apps['data'][0]['attributes']['name'], apps['data'][0]['id'])
+        return True
+    r = call('POST', '/apps', {'data': {'type': 'apps', 'attributes': {
+        'name': name, 'sku': bundle.replace('.', '-'), 'primaryLocale': 'en-US', 'bundleId': bundle},
+        'relationships': {'bundleId': {'data': {'type': 'bundleIds', 'id': bid}}}}})
+    if r:
+        print('Created app record:', r['data']['id'])
+        return True
+    print('APP_RECORD_NOT_CREATED: Apple rejected creating the app record through the API.')
+    return False
+
+
+def team_id(bundle):
+    """The Apple team (App ID prefix) that owns a registered bundle id."""
+    r = call('GET', f'/bundleIds?filter[identifier]={bundle}&limit=5') or {'data': []}
+    for b in r['data']:
+        if b['attributes']['identifier'] == bundle:
+            return b['attributes'].get('seedId')
+    return None
+
+
+def preflight(bundle):
+    """Print TEAM_ID=... for the workflow, and fail clearly if the app record is missing."""
+    tid = team_id(bundle)
+    if not tid:
+        print(f'::error::Bundle id {bundle} is not registered on this Apple account.')
+        return False
+    print(f'TEAM_ID={tid}')
+    apps = call('GET', f'/apps?filter[bundleId]={bundle}&limit=1') or {'data': []}
+    if not apps['data']:
+        print(f'::error::No App Store Connect app record uses {bundle} yet. Create it once at appstoreconnect.apple.com → Apps → + → New App, choosing this bundle id, then run this workflow again.')
+        return False
+    print('App record:', apps['data'][0]['attributes']['name'])
+    return True
+
+
+def resolve_app():
+    """Optionally target another app by bundle id (ASC_BUNDLE_ID), e.g. Unwind with Ma Dukes."""
+    global APP_ID
+    bundle = os.environ.get('ASC_BUNDLE_ID', '').strip()
+    if not bundle:
+        return True
+    r = call('GET', f'/apps?filter[bundleId]={bundle}&limit=1')
+    if not r or not r.get('data'):
+        print(f'No App Store Connect app found for bundle id {bundle}. Create the app record first.')
+        return False
+    APP_ID = r['data'][0]['id']
+    return True
+
+
 def rename(new_name):
     infos = call('GET', f'/apps/{APP_ID}/appInfos?include=appInfoLocalizations') or {'data': []}
     locs = {i['id']: i for i in infos.get('included', []) if i['type'] == 'appInfoLocalizations'}
@@ -224,7 +291,11 @@ def upload_screens(loc_id, display_type, files):
 
 
 def prepare():
-    L = json.load(open('store/listing.json'))
+    # ASC_STORE_DIR picks the app's listing folder (store/ for D's Cannon Blast, unwind-studio/store for Ma Dukes)
+    store = os.environ.get('ASC_STORE_DIR', '').strip() or 'store'
+    L = json.load(open(f'{store}/listing.json'))
+    cats = L.get('categories') or ['GAMES', 'GAMES_ACTION', 'GAMES_CASUAL']
+    print('Listing:', L['name'], 'from', store)
     ok = {}
     # 1. app-level settings
     ok['content rights'] = call('PATCH', f'/apps/{APP_ID}', {'data': {'type': 'apps', 'id': APP_ID,
@@ -252,7 +323,7 @@ def prepare():
     iid = info['id']
     cat = lambda c: {'data': {'type': 'appCategories', 'id': c}}
     ok['category'] = call('PATCH', f'/appInfos/{iid}', {'data': {'type': 'appInfos', 'id': iid, 'relationships': {
-        'primaryCategory': cat('GAMES'), 'primarySubcategoryOne': cat('GAMES_ACTION'), 'primarySubcategoryTwo': cat('GAMES_CASUAL')}}}) is not None
+        'primaryCategory': cat(cats[0]), 'primarySubcategoryOne': cat(cats[1]), 'primarySubcategoryTwo': cat(cats[2])}}}) is not None
     for il in (call('GET', f'/appInfos/{iid}/appInfoLocalizations') or {'data': []})['data']:
         ok['subtitle/privacy URL'] = call('PATCH', f"/appInfoLocalizations/{il['id']}", {'data': {'type': 'appInfoLocalizations', 'id': il['id'],
             'attributes': {'name': L['name'], 'subtitle': L['subtitle'], 'privacyPolicyUrl': L['privacyPolicyUrl']}}}) is not None
@@ -261,7 +332,8 @@ def prepare():
         aid = ard['data']['id']
         skip = ('kidsAgeBand', 'ageRatingOverride', 'ageRatingOverrideV2', 'koreaAgeRatingOverride', 'developerAgeRatingInfoUrl', 'gracRatingClassificationNumber')
         attrs = {k: 'NONE' for k in ard['data']['attributes'] if k not in skip}
-        attrs['gunsOrOtherWeapons'] = 'INFREQUENT_OR_MILD'  # a cartoon cannon (fired only at cargo) - declared honestly
+        # D's Cannon Blast: a cartoon cannon (fired only at cargo) - declared honestly. Other apps list their own answers.
+        attrs.update(L.get('ageRating', {'gunsOrOtherWeapons': 'INFREQUENT_OR_MILD'}))
         # Apple's form mixes yes/no and none/mild/frequent questions: let its error messages tell us which is which
         done = False
         for _ in range(6):
@@ -305,8 +377,8 @@ def prepare():
             'attributes': {'availableInNewTerritories': True}, 'relationships': {'app': {'data': {'type': 'apps', 'id': APP_ID}},
             'territoryAvailabilities': {'data': [{'type': 'territoryAvailabilities', 'id': i['id']} for i in inc]}}}, 'included': inc}) is not None
     # 6. screenshots
-    iphone = [f'store/screenshot-{i}.png' for i in range(1, 7)]
-    ipad = [f'store/ipad-screenshot-{i}.png' for i in range(1, 7)]
+    iphone = [f'{store}/screenshot-{i}.png' for i in range(1, 7)]
+    ipad = [f'{store}/ipad-screenshot-{i}.png' for i in range(1, 7)]
     ok['iPhone screenshots'] = upload_screens(loc['id'], 'APP_IPHONE_67', iphone) or upload_screens(loc['id'], 'APP_IPHONE_69', iphone)
     ok['iPad screenshots'] = upload_screens(loc['id'], 'APP_IPAD_PRO_3GEN_129', ipad)
     # 7. newest processed build
@@ -327,10 +399,11 @@ def prepare():
         ok['review contact'] = call('POST', '/appStoreReviewDetails', {'data': {'type': 'appStoreReviewDetails', 'attributes': R,
             'relationships': {'appStoreVersion': {'data': {'type': 'appStoreVersions', 'id': vid}}}}}) is not None
     print('Review phone set:', bool(L['review'].get('contactPhone')))
-    # 9. Game Center on this version
-    gcv = call('POST', '/gameCenterAppVersions', {'data': {'type': 'gameCenterAppVersions', 'relationships': {
+    # 9. Game Center on this version (only for apps that use it)
+    gcv = L.get('gameCenter', True) and call('POST', '/gameCenterAppVersions', {'data': {'type': 'gameCenterAppVersions', 'relationships': {
         'appStoreVersion': {'data': {'type': 'appStoreVersions', 'id': vid}}}}})
-    print('Game Center app version:', 'created' if gcv else 'not created (may already exist)')
+    if L.get('gameCenter', True):
+        print('Game Center app version:', 'created' if gcv else 'not created (may already exist)')
     print('\n==== READINESS ====')
     for k, v in ok.items():
         print(('OK   ' if v else 'FAIL ') + k)
@@ -425,6 +498,13 @@ def submit():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'preflight':
+        sys.exit(0 if preflight(os.environ.get('ASC_BUNDLE_ID', '').strip()) else 1)
+    if len(sys.argv) > 1 and sys.argv[1] == 'register-app':
+        ok = register_app(os.environ.get('ASC_BUNDLE_ID', '').strip(), os.environ.get('ASC_APP_NAME', 'Unwind with Ma Dukes'))
+        sys.exit(0 if ok else 1)
+    if not resolve_app():
+        sys.exit(1)
     action = sys.argv[1] if len(sys.argv) > 1 else 'status'
     if action == 'add-testers':
         add_testers([e.strip() for e in sys.argv[2].split(',') if e.strip()])

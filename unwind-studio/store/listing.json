@@ -1,0 +1,24 @@
+{
+  "name": "Unwind with Ma Dukes",
+  "subtitle": "Jigsaw, paint & hidden objects",
+  "promotionalText": "A calm corner for jigsaws, paint-by-number and hidden-object scenes. 165 original pictures, seasonal picks, and you can play with your own photos too.",
+  "description": "Take a breath and unwind. Unwind with Ma Dukes is a gentle collection of jigsaw puzzles, paint-by-number pictures and hidden-object scenes, made to be easy on the eyes and easy to use. No timers, no pressure. Go at your own pace, and everything saves as you go.\n\nTHREE WAYS TO RELAX\n• Puzzle: jigsaws in 36, 64, 100 or 196 pieces. Pieces snap together, and you can sort the edges or peek at the picture any time.\n• Paint: paint-by-number with big, clear numbers, or colour the picture freely however you like.\n• Find: cosy scenes full of little objects to spot, with a hint whenever you want one.\n\n165 ORIGINAL PICTURES IN 20 COLLECTIONS\nSeaside towns, a cosy library, secret gardens, woodland, a farmhouse kitchen, travel and city skylines, road trips, flowers, fairytales, a coffeehouse, pets, ocean life, the farm, sweets, crafts, national parks, sports and more. Every picture is original artwork made for this app.\n\nRIGHT FOR THE SEASON\nHome shows pictures that suit the time of year: Christmas and winter, spring, summer, autumn, Halloween, Thanksgiving, Easter and the Fourth of July.\n\nMAKE YOUR OWN\nChoose a favourite photo of family, a pet, a garden or a trip, and turn it into a jigsaw, a paint-by-number and a hidden-object scene. Your photos stay on your device. They are never uploaded.\n\nFRIENDLY BY DESIGN\n• Large buttons, clear labels and three text sizes\n• Zoom and pan with two fingers\n• Hints and step-by-step help in every activity\n• Pick up right where you left off with Keep going\n• My Gallery keeps everything you have finished\n• Works on iPhone and iPad\n\nNO FUSS\nNo ads. No sign-up. No in-app purchases. Plays offline.",
+  "keywords": "jigsaw,puzzle,paint by number,coloring,hidden object,relax,calm,cozy,seniors,photo puzzle,art,find",
+  "supportUrl": "https://www.advanta-ai.com/apps",
+  "privacyPolicyUrl": "https://www.advanta-ai.com/apps/unwind-with-ma-dukes/privacy",
+  "copyright": "2026 Davide DeMango",
+  "categories": [
+    "GAMES",
+    "GAMES_PUZZLE",
+    "GAMES_CASUAL"
+  ],
+  "gameCenter": false,
+  "review": {
+    "contactFirstName": "Davide",
+    "contactLastName": "DeMango",
+    "contactEmail": "davide@advanta-ai.com",
+    "contactPhone": "+19788338939",
+    "notes": "1. Screen recording: attached to our reply in App Review messages. It was captured on a physical iPhone running the latest iOS, starts by launching the app, and shows the typical flow: a jigsaw, a paint-by-number, a hidden-object scene, Make your own with a photo, and Settings. The app has no accounts, no user-generated content shared with others and no paid content, so there are no such flows to show.\n\n2. Purpose and audience: Unwind with Ma Dukes is a calm, single-player relaxation app with three activities: jigsaw puzzles (36 to 196 pieces), paint-by-number pictures (or free colouring) and hidden-object scenes. It is for adults, including older adults, who want a quiet, screen-friendly way to relax. It offers 165 original pictures in 20 themed collections, seasonal picks, large clear controls, three text sizes, hints, and no timers, ads or pressure.\n\n3. How to use it: no login, account or sample files are needed. Launch the app. On Home, tap Puzzle, Paint or Find under \"Choose an activity\", tap any picture, then tap Start. \"Keep going\" on Home resumes anything in progress. \"Make your own\" on Home lets the player choose any photo from the library or camera; the app turns it into a jigsaw, a paint-by-number and a hidden-object scene on the device. Settings has text size and other options.\n\n4. External services: none. The app makes no network requests and uses no data providers, authentication services, payment processors, analytics, advertising or AI services. All content is built into the app and works offline. It uses only Apple system frameworks (via Capacitor) for haptics, the status bar and the splash screen, and the system photo picker for Make your own. Photos are processed and stored only on the device and are never uploaded.\n\n5. Regions: the app works the same in all regions. It is in English. The seasonal picks on Home follow the device's date.\n\n6. Regulated industry or third-party material: not applicable. All artwork was created for this app; it contains no third-party characters, brands or protected material.\n\n7. In-App Purchase: none. The app is free with no purchases and no subscriptions."
+  },
+  "ageRating": {}
+}
