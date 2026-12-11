@@ -7,6 +7,7 @@ Actions:
   invite       - resend TestFlight invitations
   gamecenter   - enable Game Center and create the Daily Challenge leaderboard
   rename       - set the App Store name (passed in the second argument)
+  submit       - submit the prepared version for App Store review
   gc-off       - switch Game Center off on the version being submitted
   gc-profile   - enable Game Center on the bundle ID and create an App Store profile that includes it
   prepare      - fill in version 1.0 for App Store review from store/listing.json + store/*.png
@@ -385,6 +386,44 @@ def gc_off():
             print('DELETE ->', st2, json.dumps(body)[:300])
 
 
+def submit():
+    versions = (call('GET', f'/apps/{APP_ID}/appStoreVersions?filter[platform]=IOS&limit=10') or {'data': []})['data']
+    ver = next((v for v in versions if (v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')) in EDITABLE), None)
+    if not ver:
+        print('No version waiting to be submitted:', [(v['attributes']['versionString'], v['attributes'].get('appStoreState')) for v in versions]); return
+    vid = ver['id']
+    print('Submitting version', ver['attributes']['versionString'], vid)
+    subs = (call('GET', f'/reviewSubmissions?filter[app]={APP_ID}&filter[platform]=IOS&limit=20') or {'data': []})['data']
+    sub = next((x for x in subs if x['attributes'].get('state') in ('READY_FOR_REVIEW', 'UNRESOLVED_ISSUES')), None)
+    if not sub:
+        st, body = call_raw('POST', '/reviewSubmissions', {'data': {'type': 'reviewSubmissions', 'attributes': {'platform': 'IOS'},
+                            'relationships': {'app': {'data': {'type': 'apps', 'id': APP_ID}}}}})
+        if st >= 300:
+            print('!! could not open a review submission:', json.dumps(body)[:1500]); return
+        sub = body['data']
+    sid = sub['id']
+    items = (call('GET', f'/reviewSubmissions/{sid}/items') or {'data': []})['data']
+    if not items:
+        st, body = call_raw('POST', '/reviewSubmissionItems', {'data': {'type': 'reviewSubmissionItems', 'relationships': {
+            'reviewSubmission': {'data': {'type': 'reviewSubmissions', 'id': sid}},
+            'appStoreVersion': {'data': {'type': 'appStoreVersions', 'id': vid}}}}})
+        if st >= 300:
+            print('!! could not add the version:')
+            for e in body.get('errors', []):
+                print('   -', e.get('title'), '|', e.get('detail'))
+                for a in (e.get('meta') or {}).get('associatedErrors', {}).values():
+                    for x in a:
+                        print('       *', x.get('detail') or x.get('title'))
+            return
+    st, body = call_raw('PATCH', f'/reviewSubmissions/{sid}', {'data': {'type': 'reviewSubmissions', 'id': sid, 'attributes': {'submitted': True}}})
+    if st >= 300:
+        print('!! submit failed:')
+        for e in body.get('errors', []):
+            print('   -', e.get('title'), '|', e.get('detail'))
+        return
+    print('SUBMITTED FOR REVIEW. state =', body['data']['attributes'].get('state'))
+
+
 if __name__ == '__main__':
     action = sys.argv[1] if len(sys.argv) > 1 else 'status'
     if action == 'add-testers':
@@ -397,6 +436,8 @@ if __name__ == '__main__':
         rename(sys.argv[2])
     if action == 'prepare':
         prepare()
+    if action == 'submit':
+        submit()
     if action == 'gc-off':
         gc_off()
     if action == 'gc-profile':
