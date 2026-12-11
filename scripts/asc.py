@@ -9,6 +9,7 @@ Actions:
   rename       - set the App Store name (passed in the second argument)
   gc-off       - switch Game Center off on the version being submitted
   gc-profile   - enable Game Center on the bundle ID and create an App Store profile that includes it
+  submit       - send the prepared version to App Review (needs an explicit bundle_id)
   prepare      - fill in version 1.0 for App Store review from store/listing.json + store/*.png
 """
 import hashlib, json, os, sys, time, urllib.request, urllib.error
@@ -458,6 +459,64 @@ def gc_off():
             print('DELETE ->', st2, json.dumps(body)[:300])
 
 
+def submit():
+    """Send the editable App Store version, with its attached build, to App Review."""
+    if not os.environ.get('ASC_BUNDLE_ID', '').strip():
+        print('!! submit needs an explicit bundle_id so the wrong app is never sent'); return False
+    app = call('GET', f'/apps/{APP_ID}')
+    print('Submitting:', app['data']['attributes']['name'] if app else APP_ID)
+    if app and not app['data']['attributes'].get('contentRightsDeclaration'):
+        call('PATCH', f'/apps/{APP_ID}', {'data': {'type': 'apps', 'id': APP_ID,
+             'attributes': {'contentRightsDeclaration': 'DOES_NOT_USE_THIRD_PARTY_CONTENT'}}})
+    versions = (call('GET', f'/apps/{APP_ID}/appStoreVersions?filter[platform]=IOS&limit=10') or {'data': []})['data']
+    for v in versions:
+        print('  version', v['attributes'].get('versionString'), v['attributes'].get('appStoreState'))
+    ver = next((v for v in versions if (v['attributes'].get('appStoreState') or v['attributes'].get('appVersionState')) in EDITABLE), None)
+    if not ver:
+        print('!! no version waiting to be submitted (it may already be in review)'); return False
+    vid = ver['id']
+    b = call('GET', f'/appStoreVersions/{vid}/build')
+    if not b or not b.get('data'):
+        print('!! no build attached to the version'); return False
+    print('  build', b['data']['attributes']['version'], 'attached')
+    # reuse an open submission if one was started, otherwise start one
+    subs = (call('GET', f'/reviewSubmissions?filter[app]={APP_ID}&filter[platform]=IOS&limit=20') or {'data': []})['data']
+    for x in subs:
+        print('  existing submission', x['id'], x['attributes'].get('state'))
+    sub = next((x for x in subs if x['attributes'].get('state') == 'READY_FOR_REVIEW'), None)
+    if not sub:
+        st, body = call_raw('POST', '/reviewSubmissions', {'data': {'type': 'reviewSubmissions', 'attributes': {'platform': 'IOS'},
+                             'relationships': {'app': {'data': {'type': 'apps', 'id': APP_ID}}}}})
+        if st >= 300:
+            print('!! could not start a submission:', json.dumps(body)[:1500]); return False
+        sub = body['data']
+    sid = sub['id']
+    items = (call('GET', f'/reviewSubmissions/{sid}/items') or {'data': []})['data']
+    if not items:
+        st, body = call_raw('POST', '/reviewSubmissionItems', {'data': {'type': 'reviewSubmissionItems', 'relationships': {
+            'reviewSubmission': {'data': {'type': 'reviewSubmissions', 'id': sid}},
+            'appStoreVersion': {'data': {'type': 'appStoreVersions', 'id': vid}}}}})
+        if st >= 300:
+            print('!! could not add the version to the submission:')
+            for e in body.get('errors', []):
+                print('   -', e.get('title'), '|', e.get('detail'))
+                for a in (e.get('meta') or {}).get('associatedErrors', {}).values():
+                    for x in a:
+                        print('       *', x.get('detail') or x.get('title'))
+            return False
+    st, body = call_raw('PATCH', f'/reviewSubmissions/{sid}', {'data': {'type': 'reviewSubmissions', 'id': sid, 'attributes': {'submitted': True}}})
+    if st >= 300:
+        print('!! Apple did not accept the submission:')
+        for e in body.get('errors', []):
+            print('   -', e.get('title'), '|', e.get('detail'))
+            for a in (e.get('meta') or {}).get('associatedErrors', {}).values():
+                for x in a:
+                    print('       *', x.get('detail') or x.get('title'))
+        return False
+    print('SUBMITTED for App Review: state', body['data']['attributes'].get('state'))
+    return True
+
+
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'preflight':
         sys.exit(0 if preflight(os.environ.get('ASC_BUNDLE_ID', '').strip()) else 1)
@@ -481,4 +540,6 @@ if __name__ == '__main__':
         gc_off()
     if action == 'gc-profile':
         gc_profile()
+    if action == 'submit':
+        submit()
     status()
