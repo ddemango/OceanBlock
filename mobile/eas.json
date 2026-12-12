@@ -15,6 +15,12 @@
       "android": {
         "buildType": "apk"
       }
+    },
+    "simulator": {
+      "ios": {
+        "simulator": true
+      },
+      "distribution": "internal"
     }
   },
   "submit": {

@@ -1,0 +1,13 @@
+1. Screen recording: attached to this reply, recorded on a physical iPhone running the latest iOS. It starts at app launch and shows the typical flow: loading screen, daily reward, playing and clearing levels, the win screen, the Armory, Goals, Lucky Spin, Daily Challenge, power-ups and Settings. The app has no account registration or login, no user-generated content and no paid content or in-app purchases.
+
+2. Purpose and audience: D's Cannon Blast is a casual physics arcade game for players of all ages. The player aims a ship's cannon and fires cannonballs to knock towers of cargo (crates, barrels, ice blocks, balloons) off rafts into the sea before running out of shots. Its value is quick, satisfying, offline entertainment: hundreds of levels that get gradually harder, with ocean weather events, collectible cannonballs and cannon colors, daily rewards and a daily challenge level.
+
+3. Instructions: no setup, login or sample files are needed. Launch the app and tap Play. Hold a finger on the screen to fire and drag to aim; sink every piece of cargo to clear the level. From the home screen: Armory (unlock cannonballs and cannon paint with in-game coins), Goals (achievements), Spin (one free Lucky Spin per day for in-game rewards), Daily (one special challenge level per day). During play, the three round buttons at the bottom left are one-use power-ups, and the gear button opens Settings (sound, music, vibration, restart, home).
+
+4. External services: none. The game runs entirely on the device and works offline. It uses no third-party services, SDKs, data providers, analytics, advertising, authentication services, payment processors or AI services. All game content is bundled inside the app.
+
+5. Regional differences: none. The app's features and content are identical in all regions. The app is in English.
+
+6. Regulated industry / third-party material: not applicable. The app is not in a regulated industry, and all artwork, sounds and music are original to the app (no licensed or protected third-party material).
+
+7. In-App Purchase: none. The app is completely free, with no in-app purchases, subscriptions or ads. Coins, power-ups and unlocks are earned only by playing.
