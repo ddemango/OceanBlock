@@ -1,0 +1,1620 @@
+<roblox version="4">
+  <Item class="ServerScriptService" referent="0">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Folder" referent="1">
+      <Properties>
+        <string name="Name">IslandFlyers</string>
+      </Properties>
+      <Item class="Script" referent="2">
+        <Properties>
+          <string name="Name">Main</string>
+          <token name="RunContext">0</token>
+          <string name="Source"><![CDATA[-- Island Flyers: server game logic.
+-- Builds the map, spawns planes and helicopters at the kiosks, hands flight
+-- control to whoever is in the pilot seat, and scores rings and deliveries.
+
+local CollectionService = game:GetService("CollectionService")
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local VehicleBuilder = require(script.Parent.VehicleBuilder)
+local WorldBuilder = require(script.Parent.WorldBuilder)
+
+local RING_REWARD = 10
+local RING_RESPAWN_SECONDS = 20
+local DELIVERY_REWARD = 50
+local DELIVERY_MAX_SPEED = 25
+local DELIVERY_RADIUS = 20
+local DELIVERY_HEIGHT = 14
+local PAD_CLEAR_RADIUS = 34
+local STAT_NAMES = { "Coins", "Rings", "Deliveries" }
+
+local rewardEvent = Instance.new("RemoteEvent")
+rewardEvent.Name = "IslandFlyersReward"
+rewardEvent.Parent = ReplicatedStorage
+
+local respawnEvent = Instance.new("RemoteEvent")
+respawnEvent.Name = "IslandFlyersRespawn"
+respawnEvent.Parent = ReplicatedStorage
+
+local world = WorldBuilder.build()
+
+local vehicleFolder = Instance.new("Folder")
+vehicleFolder.Name = "Vehicles"
+vehicleFolder.Parent = Workspace
+
+local vehicles: { [Player]: Model } = {}
+
+---------------------------------------------------------------------------
+-- Saved stats
+
+local store: DataStore? = nil
+pcall(function()
+	store = DataStoreService:GetDataStore("IslandFlyers_v1")
+end)
+
+local function statValue(player: Player, name: string): IntValue?
+	local stats = player:FindFirstChild("leaderstats")
+	local value = stats and stats:FindFirstChild(name)
+	if value and value:IsA("IntValue") then
+		return value
+	end
+	return nil
+end
+
+local function addStat(player: Player, name: string, amount: number)
+	local value = statValue(player, name)
+	if value then
+		value.Value += amount
+	end
+end
+
+local function savePlayer(player: Player)
+	if not store or not player:GetAttribute("StatsLoaded") then
+		return
+	end
+	local data = {}
+	for _, name in STAT_NAMES do
+		local value = statValue(player, name)
+		data[name] = if value then value.Value else 0
+	end
+	local dataStore = store
+	pcall(function()
+		dataStore:SetAsync("player_" .. player.UserId, data)
+	end)
+end
+
+local function onPlayerAdded(player: Player)
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	for _, name in STAT_NAMES do
+		local value = Instance.new("IntValue")
+		value.Name = name
+		value.Parent = stats
+	end
+	stats.Parent = player
+
+	if store then
+		local dataStore = store
+		local ok, data = pcall(function()
+			return dataStore:GetAsync("player_" .. player.UserId)
+		end)
+		if ok then
+			if type(data) == "table" then
+				for _, name in STAT_NAMES do
+					local value = statValue(player, name)
+					if value and type(data[name]) == "number" then
+						value.Value += data[name]
+					end
+				end
+			end
+			-- Only save back if loading worked, so a failed load never wipes progress.
+			player:SetAttribute("StatsLoaded", true)
+		end
+	end
+end
+
+---------------------------------------------------------------------------
+-- Vehicles
+
+local function removeVehicle(player: Player)
+	local model = vehicles[player]
+	vehicles[player] = nil
+	if model then
+		model:Destroy()
+	end
+end
+
+local function pilotSeat(model: Instance): VehicleSeat?
+	local seat = model:FindFirstChild("PilotSeat")
+	if seat and seat:IsA("VehicleSeat") then
+		return seat
+	end
+	return nil
+end
+
+local function hookVehicle(model: Model)
+	local root = model.PrimaryPart
+	local seat = pilotSeat(model)
+	if not root or not seat then
+		return
+	end
+	local prompt = root:FindFirstChildOfClass("ProximityPrompt")
+
+	seat:GetPropertyChangedSignal("Occupant"):Connect(function()
+		local humanoid = seat.Occupant
+		local pilot = humanoid and Players:GetPlayerFromCharacter(humanoid.Parent)
+		model:SetAttribute("EngineOn", pilot ~= nil)
+		if prompt then
+			prompt.Enabled = humanoid == nil
+		end
+		-- The pilot's own client simulates the aircraft while they fly it.
+		pcall(function()
+			if pilot then
+				root:SetNetworkOwner(pilot)
+			else
+				root:SetNetworkOwnershipAuto()
+			end
+		end)
+	end)
+
+	if prompt then
+		prompt.Triggered:Connect(function(player)
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if humanoid and humanoid.Health > 0 and not seat.Occupant then
+				seat:Sit(humanoid)
+			end
+		end)
+	end
+end
+
+local function spawnVehicle(player: Player, pad)
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 or humanoid.SeatPart then
+		return
+	end
+
+	-- Clear abandoned aircraft off the pad; leave it alone if someone is in one.
+	for _, other in CollectionService:GetTagged(VehicleBuilder.VEHICLE_TAG) do
+		if other:IsA("Model") and other.PrimaryPart and other:IsDescendantOf(Workspace) then
+			if (other.PrimaryPart.Position - pad.position).Magnitude < PAD_CLEAR_RADIUS then
+				local seat = pilotSeat(other)
+				if seat and seat.Occupant then
+					rewardEvent:FireClient(player, 0, "That pad is in use. Try another one.")
+					return
+				end
+				other:Destroy()
+			end
+		end
+	end
+
+	removeVehicle(player)
+
+	local model = VehicleBuilder.build(pad.kind, player.UserId)
+	model:SetAttribute("OwnerUserId", player.UserId)
+	local lift = VehicleBuilder.GROUND_OFFSET[pad.kind] + 0.6
+	model:PivotTo(pad.spawnCFrame + Vector3.new(0, lift, 0))
+	model.Parent = vehicleFolder
+	hookVehicle(model)
+	vehicles[player] = model
+
+	task.delay(0.3, function()
+		local seat = pilotSeat(model)
+		if seat and model.Parent and humanoid.Health > 0 and not seat.Occupant and not humanoid.SeatPart then
+			seat:Sit(humanoid)
+		end
+	end)
+end
+
+for _, pad in world.pads do
+	pad.prompt.Triggered:Connect(function(player)
+		spawnVehicle(player, pad)
+	end)
+end
+
+-- Who is flying the aircraft that this part belongs to?
+local function pilotFromHit(hit: BasePart): (Player?, Model?)
+	local model = hit:FindFirstAncestorWhichIsA("Model")
+	while model do
+		if CollectionService:HasTag(model, VehicleBuilder.VEHICLE_TAG) then
+			local seat = pilotSeat(model)
+			local humanoid = seat and seat.Occupant
+			if humanoid then
+				return Players:GetPlayerFromCharacter(humanoid.Parent), model
+			end
+			return nil, nil
+		end
+		local player = Players:GetPlayerFromCharacter(model)
+		if player then
+			local humanoid = model:FindFirstChildOfClass("Humanoid")
+			local seat = humanoid and humanoid.SeatPart
+			local vehicle = seat and seat.Parent
+			if vehicle and vehicle:IsA("Model") and CollectionService:HasTag(vehicle, VehicleBuilder.VEHICLE_TAG) then
+				return player, vehicle
+			end
+			return nil, nil
+		end
+		model = model:FindFirstAncestorWhichIsA("Model")
+	end
+	return nil, nil
+end
+
+---------------------------------------------------------------------------
+-- Rings
+
+local function setRingActive(ring, active: boolean)
+	ring.active = active
+	for _, part in ring.parts do
+		part.Transparency = if active then 0 else 0.85
+	end
+end
+
+for _, ring in world.rings do
+	ring.trigger.Touched:Connect(function(hit)
+		if not ring.active then
+			return
+		end
+		local player = pilotFromHit(hit)
+		if not player then
+			return
+		end
+		setRingActive(ring, false)
+		addStat(player, "Coins", RING_REWARD)
+		addStat(player, "Rings", 1)
+		rewardEvent:FireClient(player, RING_REWARD, "Ring!")
+		task.delay(RING_RESPAWN_SECONDS, setRingActive, ring, true)
+	end)
+end
+
+---------------------------------------------------------------------------
+-- Helicopter deliveries: land on the pad with the green beacon.
+
+local random = Random.new()
+local targetIndex = 0
+
+local function chooseTarget()
+	local nextIndex = targetIndex
+	while nextIndex == targetIndex do
+		nextIndex = random:NextInteger(1, #world.landings)
+	end
+	targetIndex = nextIndex
+	for index, landing in world.landings do
+		landing.beacon.Transparency = if index == targetIndex then 0.55 else 1
+	end
+	local target = world.landings[targetIndex]
+	Workspace:SetAttribute("DeliveryName", target.name)
+	Workspace:SetAttribute("DeliveryPosition", target.position)
+end
+
+-- A helicopter counts as delivered once it is low over the target pad and
+-- has slowed right down.
+local function checkDelivery()
+	local target = world.landings[targetIndex]
+	for _, vehicle in CollectionService:GetTagged(VehicleBuilder.VEHICLE_TAG) do
+		if not vehicle:IsA("Model") or vehicle:GetAttribute("VehicleType") ~= "Helicopter" then
+			continue
+		end
+		local root = vehicle.PrimaryPart
+		local seat = pilotSeat(vehicle)
+		local humanoid = seat and seat.Occupant
+		local player = humanoid and Players:GetPlayerFromCharacter(humanoid.Parent)
+		if not root or not player then
+			continue
+		end
+		local offset = root.Position - target.position
+		local sideways = Vector3.new(offset.X, 0, offset.Z).Magnitude
+		local slow = root.AssemblyLinearVelocity.Magnitude < DELIVERY_MAX_SPEED
+		if sideways < DELIVERY_RADIUS and offset.Y > 0 and offset.Y < DELIVERY_HEIGHT and slow then
+			addStat(player, "Coins", DELIVERY_REWARD)
+			addStat(player, "Deliveries", 1)
+			rewardEvent:FireClient(player, DELIVERY_REWARD, "Delivered to " .. target.name .. "!")
+			chooseTarget()
+			return
+		end
+	end
+end
+
+chooseTarget()
+
+task.spawn(function()
+	while true do
+		task.wait(0.4)
+		checkDelivery()
+	end
+end)
+
+---------------------------------------------------------------------------
+-- Players
+
+local lastRespawn: { [Player]: number } = {}
+
+respawnEvent.OnServerEvent:Connect(function(player)
+	local now = os.clock()
+	if now - (lastRespawn[player] or 0) < 3 then
+		return
+	end
+	lastRespawn[player] = now
+	removeVehicle(player)
+	player:LoadCharacter()
+end)
+
+Players.PlayerAdded:Connect(onPlayerAdded)
+for _, player in Players:GetPlayers() do
+	task.spawn(onPlayerAdded, player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	removeVehicle(player)
+	lastRespawn[player] = nil
+	savePlayer(player)
+end)
+
+game:BindToClose(function()
+	for _, player in Players:GetPlayers() do
+		savePlayer(player)
+	end
+end)
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="3">
+        <Properties>
+          <string name="Name">VehicleBuilder</string>
+          <string name="Source"><![CDATA[-- Builds the plane and the helicopter out of plain parts.
+-- Each vehicle is one welded assembly around a root part named "Body".
+-- Forward is the root's LookVector (-Z).
+
+local CollectionService = game:GetService("CollectionService")
+
+local VehicleBuilder = {}
+
+VehicleBuilder.VEHICLE_TAG = "IslandFlyersVehicle"
+VehicleBuilder.SPINNER_TAG = "IslandFlyersSpinner"
+
+-- Distance from the root's centre down to the bottom of the landing gear.
+VehicleBuilder.GROUND_OFFSET = {
+	Plane = 4.5,
+	Helicopter = 4.7,
+}
+
+local SLIPPERY = PhysicalProperties.new(0.7, 0.08, 0, 100, 1)
+
+type PartOptions = {
+	material: Enum.Material?,
+	transparency: number?,
+	shape: Enum.PartType?,
+	collide: boolean?,
+	weld: boolean?,
+	physical: PhysicalProperties?,
+}
+
+local function addPart(
+	model: Model,
+	root: BasePart?,
+	name: string,
+	size: Vector3,
+	offset: CFrame,
+	color: Color3,
+	options: PartOptions?
+): Part
+	local opts: PartOptions = options or {}
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Size = size
+	part.CFrame = offset
+	part.Color = color
+	part.Material = opts.material or Enum.Material.SmoothPlastic
+	part.Transparency = opts.transparency or 0
+	part.Shape = opts.shape or Enum.PartType.Block
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.CanCollide = opts.collide ~= false
+	part.Anchored = false
+	part.Massless = root ~= nil
+	if opts.physical then
+		part.CustomPhysicalProperties = opts.physical
+	end
+	part.Parent = model
+	if root and opts.weld ~= false then
+		local weld = Instance.new("WeldConstraint")
+		weld.Part0 = root
+		weld.Part1 = part
+		weld.Parent = part
+	end
+	return part
+end
+
+-- A part the client spins for show (propellers and rotors).
+local function addSpinner(
+	model: Model,
+	root: BasePart,
+	name: string,
+	size: Vector3,
+	offset: CFrame,
+	color: Color3,
+	axis: string,
+	speed: number
+): Part
+	local blade = addPart(model, root, name, size, offset, color, { collide = false, weld = false })
+	blade.CanTouch = false
+	blade.CanQuery = false
+	local weld = Instance.new("Weld")
+	weld.Name = name .. "Spin"
+	weld.Part0 = root
+	weld.Part1 = blade
+	weld.C0 = offset
+	weld:SetAttribute("Axis", axis)
+	weld:SetAttribute("Speed", speed)
+	weld.Parent = root
+	CollectionService:AddTag(weld, VehicleBuilder.SPINNER_TAG)
+	return blade
+end
+
+local function addSeat(model: Model, root: BasePart, offset: CFrame): VehicleSeat
+	local seat = Instance.new("VehicleSeat")
+	seat.Name = "PilotSeat"
+	seat.Size = Vector3.new(2, 0.6, 2)
+	seat.CFrame = offset
+	seat.Color = Color3.fromRGB(40, 40, 45)
+	seat.Material = Enum.Material.Fabric
+	seat.TopSurface = Enum.SurfaceType.Smooth
+	seat.BottomSurface = Enum.SurfaceType.Smooth
+	seat.HeadsUpDisplay = false
+	seat.MaxSpeed = 0
+	seat.Torque = 0
+	seat.TurnSpeed = 0
+	seat.Massless = true
+	seat.Parent = model
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = root
+	weld.Part1 = seat
+	weld.Parent = seat
+	return seat
+end
+
+-- The constraints the pilot's client drives. They start disabled, so an
+-- empty vehicle is just a loose object.
+local function addFlightConstraints(root: BasePart)
+	local centre = Instance.new("Attachment")
+	centre.Name = "Centre"
+	centre.Parent = root
+
+	local drive = Instance.new("LinearVelocity")
+	drive.Name = "Drive"
+	drive.Attachment0 = centre
+	drive.RelativeTo = Enum.ActuatorRelativeTo.World
+	drive.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+	drive.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+	drive.MaxAxesForce = Vector3.zero
+	drive.VectorVelocity = Vector3.zero
+	drive.Enabled = false
+	drive.Parent = root
+
+	local steer = Instance.new("AlignOrientation")
+	steer.Name = "Steer"
+	steer.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	steer.Attachment0 = centre
+	steer.MaxTorque = 1e9
+	steer.Responsiveness = 25
+	steer.Enabled = false
+	steer.Parent = root
+end
+
+local function addPilotPrompt(root: BasePart)
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.Name = "PilotPrompt"
+	prompt.ActionText = "Pilot"
+	prompt.ObjectText = "Aircraft"
+	prompt.KeyboardKeyCode = Enum.KeyCode.F
+	prompt.MaxActivationDistance = 18
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = root
+end
+
+local function finish(model: Model, root: BasePart, kind: string)
+	addFlightConstraints(root)
+	addPilotPrompt(root)
+	model.PrimaryPart = root
+	model:SetAttribute("VehicleType", kind)
+	model:SetAttribute("EngineOn", false)
+	CollectionService:AddTag(model, VehicleBuilder.VEHICLE_TAG)
+end
+
+local function buildPlane(accent: Color3): Model
+	local white = Color3.fromRGB(240, 240, 235)
+	local dark = Color3.fromRGB(45, 45, 50)
+
+	local model = Instance.new("Model")
+	model.Name = "Plane"
+
+	local root = addPart(model, nil, "Body", Vector3.new(4, 4, 20), CFrame.new(), white)
+
+	addPart(model, root, "Nose", Vector3.new(3.4, 3.4, 3), CFrame.new(0, 0, -11.5), accent)
+	addPart(model, root, "Stripe", Vector3.new(4.1, 1, 20.1), CFrame.new(0, 0.4, 0), accent, { collide = false })
+	addPart(model, root, "Wing", Vector3.new(36, 0.6, 6), CFrame.new(0, -0.8, -1.5), white)
+	addPart(model, root, "WingTipL", Vector3.new(3, 0.7, 6.1), CFrame.new(-16.6, -0.8, -1.5), accent, { collide = false })
+	addPart(model, root, "WingTipR", Vector3.new(3, 0.7, 6.1), CFrame.new(16.6, -0.8, -1.5), accent, { collide = false })
+	addPart(model, root, "Tailplane", Vector3.new(12, 0.4, 3.5), CFrame.new(0, 0.8, 8.4), white)
+	addPart(model, root, "Fin", Vector3.new(0.5, 5, 4), CFrame.new(0, 4.4, 8), accent)
+	addPart(
+		model,
+		root,
+		"Windshield",
+		Vector3.new(3.6, 2.2, 0.3),
+		CFrame.new(0, 3, -3.6) * CFrame.Angles(math.rad(-25), 0, 0),
+		Color3.fromRGB(170, 220, 255),
+		{ material = Enum.Material.Glass, transparency = 0.5, collide = false }
+	)
+
+	addSpinner(model, root, "Propeller", Vector3.new(0.9, 10, 0.3), CFrame.new(0, 0, -13.3), dark, "Z", 28)
+	addPart(model, root, "Hub", Vector3.new(1.2, 1.2, 1.2), CFrame.new(0, 0, -13.3), dark, {
+		shape = Enum.PartType.Ball,
+		collide = false,
+	})
+
+	local wheelSize = Vector3.new(2, 2, 2)
+	for _, spot in { Vector3.new(0, -3.5, -7), Vector3.new(-5, -3.5, 1.5), Vector3.new(5, -3.5, 1.5) } do
+		addPart(model, root, "Wheel", wheelSize, CFrame.new(spot), dark, {
+			shape = Enum.PartType.Ball,
+			physical = SLIPPERY,
+		})
+		addPart(
+			model,
+			root,
+			"Strut",
+			Vector3.new(0.4, 1.8, 0.4),
+			CFrame.new(spot + Vector3.new(0, 1.3, 0)),
+			Color3.fromRGB(150, 150, 155),
+			{ collide = false }
+		)
+	end
+
+	addSeat(model, root, CFrame.new(0, 2.3, -0.5))
+	finish(model, root, "Plane")
+	return model
+end
+
+local function buildHelicopter(accent: Color3): Model
+	local dark = Color3.fromRGB(45, 45, 50)
+	local glass = Color3.fromRGB(170, 220, 255)
+
+	local model = Instance.new("Model")
+	model.Name = "Helicopter"
+
+	-- The root is the engine block behind the cabin.
+	local root = addPart(model, nil, "Body", Vector3.new(6, 6, 6), CFrame.new(), accent)
+
+	addPart(model, root, "CabinFloor", Vector3.new(6, 0.6, 6), CFrame.new(0, -2.7, -6), dark)
+	addPart(model, root, "CabinRoof", Vector3.new(6, 0.5, 6), CFrame.new(0, 2.75, -6), accent)
+	addPart(model, root, "Canopy", Vector3.new(6, 5, 0.4), CFrame.new(0, 0, -9.2), glass, {
+		material = Enum.Material.Glass,
+		transparency = 0.55,
+	})
+	for _, x in { -2.85, 2.85 } do
+		addPart(model, root, "SideGlass", Vector3.new(0.3, 2.6, 6), CFrame.new(x, 1.2, -6), glass, {
+			material = Enum.Material.Glass,
+			transparency = 0.6,
+			collide = false,
+		})
+	end
+
+	addPart(model, root, "TailBoom", Vector3.new(1.2, 1.2, 12), CFrame.new(0, 1.5, 9), accent)
+	addPart(model, root, "TailFin", Vector3.new(0.4, 4.5, 2.6), CFrame.new(0, 3, 15), Color3.fromRGB(240, 240, 235))
+	addSpinner(model, root, "TailRotor", Vector3.new(0.3, 5, 0.6), CFrame.new(0.8, 3, 15.4), dark, "X", 40)
+
+	addPart(model, root, "Mast", Vector3.new(1, 1.8, 1), CFrame.new(0, 3.9, -1), dark, { collide = false })
+	local blade = addSpinner(model, root, "MainRotor", Vector3.new(32, 0.3, 1.4), CFrame.new(0, 4.9, -1), dark, "Y", 22)
+	local cross = addPart(model, nil, "MainRotorCross", Vector3.new(1.4, 0.3, 32), CFrame.new(0, 4.9, -1), dark, {
+		collide = false,
+	})
+	cross.Massless = true
+	cross.CanTouch = false
+	cross.CanQuery = false
+	local crossWeld = Instance.new("WeldConstraint")
+	crossWeld.Part0 = blade
+	crossWeld.Part1 = cross
+	crossWeld.Parent = cross
+
+	for _, x in { -3, 3 } do
+		addPart(model, root, "Skid", Vector3.new(0.6, 0.6, 13), CFrame.new(x, -4.4, -3), dark, { physical = SLIPPERY })
+		for _, z in { -6.5, 0.5 } do
+			addPart(
+				model,
+				root,
+				"SkidStrut",
+				Vector3.new(0.4, 1.4, 0.4),
+				CFrame.new(x, -3.6, z),
+				Color3.fromRGB(150, 150, 155),
+				{ collide = false }
+			)
+		end
+	end
+
+	addSeat(model, root, CFrame.new(0, -2.1, -5.5))
+	finish(model, root, "Helicopter")
+	return model
+end
+
+local ACCENTS = {
+	Color3.fromRGB(214, 62, 62),
+	Color3.fromRGB(46, 134, 222),
+	Color3.fromRGB(245, 176, 35),
+	Color3.fromRGB(39, 174, 96),
+	Color3.fromRGB(155, 89, 182),
+	Color3.fromRGB(230, 126, 34),
+}
+
+function VehicleBuilder.build(kind: string, seed: number?): Model
+	local accent = ACCENTS[((seed or 0) % #ACCENTS) + 1]
+	if kind == "Helicopter" then
+		return buildHelicopter(accent)
+	end
+	return buildPlane(accent)
+end
+
+return VehicleBuilder
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="4">
+        <Properties>
+          <string name="Name">WorldBuilder</string>
+          <string name="Source"><![CDATA[-- Builds the whole map from code when the server starts: the ocean, the
+-- airfield island, the outer islands with their helipads, and the ring course.
+
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local WorldBuilder = {}
+
+local GROUND_Y = 6 -- top of every island's grass
+local UP_RIGHT = CFrame.Angles(0, 0, math.rad(90)) -- stands a cylinder upright
+
+local SAND = Color3.fromRGB(232, 213, 160)
+local GRASS = Color3.fromRGB(96, 160, 84)
+local ASPHALT = Color3.fromRGB(58, 60, 64)
+local PAINT = Color3.fromRGB(240, 240, 235)
+local ROCK = Color3.fromRGB(120, 116, 110)
+
+type Options = {
+	material: Enum.Material?,
+	transparency: number?,
+	shape: Enum.PartType?,
+	collide: boolean?,
+}
+
+local function block(parent: Instance, name: string, size: Vector3, cframe: CFrame, color: Color3, options: Options?): Part
+	local opts: Options = options or {}
+	local part = Instance.new("Part")
+	part.Name = name
+	part.Anchored = true
+	part.Size = size
+	part.CFrame = cframe
+	part.Color = color
+	part.Material = opts.material or Enum.Material.SmoothPlastic
+	part.Transparency = opts.transparency or 0
+	part.Shape = opts.shape or Enum.PartType.Block
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	part.CanCollide = opts.collide ~= false
+	part.Parent = parent
+	return part
+end
+
+-- An upright cylinder whose top face sits at `top`.
+local function disc(
+	parent: Instance,
+	name: string,
+	diameter: number,
+	height: number,
+	top: Vector3,
+	color: Color3,
+	options: Options?
+): Part
+	local opts: Options = options or {}
+	opts.shape = Enum.PartType.Cylinder
+	return block(
+		parent,
+		name,
+		Vector3.new(height, diameter, diameter),
+		CFrame.new(top - Vector3.new(0, height / 2, 0)) * UP_RIGHT,
+		color,
+		opts
+	)
+end
+
+local function groundText(parent: Instance, text: string, size: number, position: Vector3, color: Color3)
+	local plate = block(parent, "Marking", Vector3.new(size, 0.1, size), CFrame.new(position), color, {
+		transparency = 1,
+		collide = false,
+	})
+	plate.CanTouch = false
+	plate.CanQuery = false
+	local gui = Instance.new("SurfaceGui")
+	gui.Face = Enum.NormalId.Top
+	gui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+	gui.PixelsPerStud = 8
+	gui.Parent = plate
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextScaled = true
+	label.Font = Enum.Font.GothamBold
+	label.TextColor3 = color
+	label.Parent = gui
+end
+
+local function floatingLabel(part: BasePart, text: string, height: number)
+	local gui = Instance.new("BillboardGui")
+	gui.Size = UDim2.fromScale(16, 4)
+	gui.StudsOffset = Vector3.new(0, height, 0)
+	gui.MaxDistance = 600
+	gui.AlwaysOnTop = false
+	gui.Parent = part
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextScaled = true
+	label.Font = Enum.Font.GothamBold
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0.3
+	label.Parent = gui
+end
+
+local function helipad(parent: Instance, top: Vector3, diameter: number)
+	disc(parent, "HelipadEdge", diameter + 4, 0.4, top - Vector3.new(0, 0.1, 0), PAINT)
+	disc(parent, "Helipad", diameter, 0.5, top, ASPHALT)
+	groundText(parent, "H", diameter * 0.6, top + Vector3.new(0, 0.1, 0), PAINT)
+end
+
+local function tree(parent: Instance, base: Vector3, height: number)
+	disc(parent, "Trunk", 2.2, height, base + Vector3.new(0, height, 0), Color3.fromRGB(122, 92, 62), {
+		material = Enum.Material.Wood,
+	})
+	block(
+		parent,
+		"Leaves",
+		Vector3.new(height * 0.9, height * 0.9, height * 0.9),
+		CFrame.new(base + Vector3.new(0, height + height * 0.25, 0)),
+		Color3.fromRGB(58, 132, 66),
+		{ shape = Enum.PartType.Ball, material = Enum.Material.Grass, collide = false }
+	)
+end
+
+-- A kiosk with a prompt that spawns a vehicle on the pad next to it.
+local function kiosk(parent: Instance, position: Vector3, kind: string): ProximityPrompt
+	local post = block(
+		parent,
+		kind .. "Kiosk",
+		Vector3.new(3, 5, 3),
+		CFrame.new(position + Vector3.new(0, 2.5, 0)),
+		if kind == "Plane" then Color3.fromRGB(214, 62, 62) else Color3.fromRGB(46, 134, 222),
+		{ material = Enum.Material.Neon }
+	)
+	floatingLabel(post, if kind == "Plane" then "Spawn Plane" else "Spawn Helicopter", 5)
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Spawn"
+	prompt.ObjectText = kind
+	prompt.HoldDuration = 0.3
+	prompt.MaxActivationDistance = 12
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = post
+	return prompt
+end
+
+local function buildSky()
+	Lighting.ClockTime = 14
+	Lighting.Brightness = 2.5
+	Lighting.GlobalShadows = true
+	Lighting.FogEnd = 100000
+
+	local atmosphere = Instance.new("Atmosphere")
+	atmosphere.Density = 0.28
+	atmosphere.Offset = 0.2
+	atmosphere.Haze = 1.2
+	atmosphere.Color = Color3.fromRGB(200, 220, 240)
+	atmosphere.Parent = Lighting
+
+	local clouds = Instance.new("Clouds")
+	clouds.Cover = 0.5
+	clouds.Density = 0.6
+	clouds.Parent = Workspace.Terrain
+end
+
+local function buildOcean(parent: Instance)
+	for gx = -1, 1 do
+		for gz = -1, 1 do
+			local water = block(
+				parent,
+				"Ocean",
+				Vector3.new(2048, 4, 2048),
+				CFrame.new(gx * 2048, -2, gz * 2048),
+				Color3.fromRGB(34, 120, 170)
+			)
+			water.Reflectance = 0.15
+		end
+	end
+end
+
+type Pad = { kind: string, position: Vector3, spawnCFrame: CFrame, prompt: ProximityPrompt }
+
+local function buildAirfield(parent: Instance): { Pad }
+	local pads: { Pad } = {}
+
+	block(parent, "Beach", Vector3.new(1000, 8, 620), CFrame.new(0, 0, 0), SAND, { material = Enum.Material.Sand })
+	block(parent, "Field", Vector3.new(920, 12, 540), CFrame.new(0, 0, 0), GRASS, { material = Enum.Material.Grass })
+
+	-- Runway runs east along +X.
+	local runwayZ = -130
+	block(parent, "Runway", Vector3.new(500, 0.4, 60), CFrame.new(180, GROUND_Y + 0.1, runwayZ), ASPHALT)
+	for x = -40, 400, 40 do
+		block(parent, "CentreLine", Vector3.new(18, 0.1, 1.5), CFrame.new(x, GROUND_Y + 0.35, runwayZ), PAINT, {
+			collide = false,
+		})
+	end
+	block(parent, "Apron", Vector3.new(120, 0.4, 200), CFrame.new(-110, GROUND_Y + 0.1, runwayZ), ASPHALT)
+
+	-- Plane pads on the apron, all facing down the runway.
+	local facingEast = CFrame.Angles(0, math.rad(-90), 0)
+	for _, z in { -70, -130, -190 } do
+		local position = Vector3.new(-100, GROUND_Y + 0.3, z)
+		block(parent, "PlanePad", Vector3.new(44, 0.1, 44), CFrame.new(position), Color3.fromRGB(214, 62, 62), {
+			transparency = 0.6,
+			collide = false,
+		})
+		table.insert(pads, {
+			kind = "Plane",
+			position = position,
+			spawnCFrame = CFrame.new(position) * facingEast,
+			prompt = kiosk(parent, Vector3.new(-140, GROUND_Y, z), "Plane"),
+		})
+	end
+
+	-- Helipads on the grass south of the apron.
+	for _, x in { -110, -40, 30 } do
+		local position = Vector3.new(x, GROUND_Y + 0.5, 70)
+		helipad(parent, position, 44)
+		table.insert(pads, {
+			kind = "Helicopter",
+			position = position,
+			spawnCFrame = CFrame.new(position) * facingEast,
+			prompt = kiosk(parent, Vector3.new(x, GROUND_Y, 40), "Helicopter"),
+		})
+	end
+
+	local spawn = Instance.new("SpawnLocation")
+	spawn.Name = "Spawn"
+	spawn.Anchored = true
+	spawn.Neutral = true
+	spawn.Size = Vector3.new(14, 1, 14)
+	spawn.CFrame = CFrame.new(-150, GROUND_Y + 0.5, -10)
+	spawn.Color = PAINT
+	spawn.TopSurface = Enum.SurfaceType.Smooth
+	spawn.Parent = parent
+
+	-- Hangar and control tower, for looks.
+	local hangarColor = Color3.fromRGB(176, 184, 192)
+	block(parent, "HangarBack", Vector3.new(120, 40, 4), CFrame.new(190, GROUND_Y + 20, 172), hangarColor, {
+		material = Enum.Material.Metal,
+	})
+	for _, x in { 132, 248 } do
+		block(parent, "HangarSide", Vector3.new(4, 40, 80), CFrame.new(x, GROUND_Y + 20, 130), hangarColor, {
+			material = Enum.Material.Metal,
+		})
+	end
+	block(parent, "HangarRoof", Vector3.new(124, 4, 84), CFrame.new(190, GROUND_Y + 42, 132), Color3.fromRGB(214, 62, 62), {
+		material = Enum.Material.Metal,
+	})
+	disc(parent, "Tower", 16, 70, Vector3.new(330, GROUND_Y + 70, 120), PAINT)
+	disc(parent, "TowerCab", 28, 12, Vector3.new(330, GROUND_Y + 82, 120), Color3.fromRGB(120, 190, 230), {
+		material = Enum.Material.Glass,
+		transparency = 0.3,
+	})
+
+	local random = Random.new(7)
+	for _ = 1, 26 do
+		local x = random:NextNumber(-430, 430)
+		local z = random:NextNumber(190, 250)
+		if math.abs(x - 190) > 80 then
+			tree(parent, Vector3.new(x, GROUND_Y, z), random:NextNumber(14, 24))
+		end
+	end
+
+	return pads
+end
+
+type IslandDef = { name: string, x: number, z: number, radius: number, hill: number, seed: number }
+
+local ISLANDS: { IslandDef } = {
+	{ name = "Coral Cay", x = 1150, z = -520, radius = 180, hill = 70, seed = 1 },
+	{ name = "Palm Atoll", x = -900, z = -1250, radius = 150, hill = 40, seed = 2 },
+	{ name = "Volcano Rock", x = 320, z = 1500, radius = 230, hill = 130, seed = 3 },
+	{ name = "Lighthouse Point", x = -1500, z = 600, radius = 140, hill = 50, seed = 4 },
+	{ name = "Twin Palms", x = 1900, z = 900, radius = 200, hill = 90, seed = 5 },
+	{ name = "Far Reef", x = -420, z = -2200, radius = 160, hill = 60, seed = 6 },
+}
+
+type Landing = { name: string, position: Vector3, beacon: BasePart }
+
+local function landingZone(parent: Instance, name: string, top: Vector3): Landing
+	helipad(parent, top, 44)
+	local beacon = disc(parent, "Beacon", 7, 700, top + Vector3.new(0, 700, 0), Color3.fromRGB(80, 255, 140), {
+		material = Enum.Material.Neon,
+		transparency = 1,
+		collide = false,
+	})
+	beacon.CanTouch = false
+	beacon.CanQuery = false
+	beacon.CastShadow = false
+	return { name = name, position = top, beacon = beacon }
+end
+
+local function buildIslands(parent: Instance): { Landing }
+	local landings: { Landing } = {}
+
+	for _, def in ISLANDS do
+		local folder = Instance.new("Folder")
+		folder.Name = def.name
+		folder.Parent = parent
+
+		local centre = Vector3.new(def.x, 0, def.z)
+		disc(folder, "Beach", def.radius * 2, 10, centre + Vector3.new(0, 4, 0), SAND, { material = Enum.Material.Sand })
+		disc(folder, "Field", def.radius * 1.7, 10, centre + Vector3.new(0, GROUND_Y, 0), GRASS, {
+			material = Enum.Material.Grass,
+		})
+
+		-- A dome of rock on the north half of the island.
+		local hillOffset = Vector3.new(0, 0, -def.radius * 0.35)
+		block(
+			folder,
+			"Hill",
+			Vector3.new(def.hill * 2, def.hill * 2, def.hill * 2),
+			CFrame.new(centre + hillOffset + Vector3.new(0, GROUND_Y - def.hill * 0.35, 0)),
+			ROCK,
+			{ shape = Enum.PartType.Ball, material = Enum.Material.Slate }
+		)
+
+		local random = Random.new(def.seed)
+		for _ = 1, 10 do
+			local angle = random:NextNumber(0, math.pi) -- south half only
+			local distance = random:NextNumber(def.radius * 0.55, def.radius * 0.78)
+			local spot = centre + Vector3.new(math.cos(angle) * distance, GROUND_Y, math.sin(angle) * distance)
+			tree(folder, spot, random:NextNumber(14, 26))
+		end
+
+		local padTop = centre + Vector3.new(0, GROUND_Y + 0.5, def.radius * 0.3)
+		table.insert(landings, landingZone(folder, def.name, padTop))
+	end
+
+	-- One pad high up on a rock pillar.
+	local perch = Instance.new("Folder")
+	perch.Name = "Cloud Perch"
+	perch.Parent = parent
+	disc(perch, "Pillar", 36, 320, Vector3.new(820, 300, 640), ROCK, { material = Enum.Material.Slate })
+	disc(perch, "Platform", 90, 6, Vector3.new(820, 304, 640), ROCK, { material = Enum.Material.Slate })
+	table.insert(landings, landingZone(perch, "Cloud Perch", Vector3.new(820, 304.5, 640)))
+
+	return landings
+end
+
+type Ring = { trigger: BasePart, parts: { BasePart }, active: boolean }
+
+local RING_RADIUS = 30
+local RING_COLOR = Color3.fromRGB(255, 214, 64)
+
+local function ring(parent: Instance, position: Vector3, direction: Vector3): Ring
+	local folder = Instance.new("Folder")
+	folder.Name = "Ring"
+	folder.Parent = parent
+
+	local frame = CFrame.lookAt(position, position + direction)
+	local parts: { BasePart } = {}
+	local segments = 16
+	local length = 2 * RING_RADIUS * math.tan(math.pi / segments) + 0.4
+	for i = 1, segments do
+		local angle = (i / segments) * math.pi * 2
+		local offset = Vector3.new(math.cos(angle) * RING_RADIUS, math.sin(angle) * RING_RADIUS, 0)
+		local segment = block(
+			folder,
+			"Segment",
+			Vector3.new(length, 2.4, 2.4),
+			frame * CFrame.new(offset) * CFrame.Angles(0, 0, angle + math.pi / 2),
+			RING_COLOR,
+			{ material = Enum.Material.Neon, collide = false }
+		)
+		segment.CanTouch = false
+		segment.CanQuery = false
+		segment.CastShadow = false
+		table.insert(parts, segment)
+	end
+
+	-- A thick invisible plug in the middle of the ring; flying through it scores.
+	local trigger = block(
+		folder,
+		"RingTrigger",
+		Vector3.new(14, RING_RADIUS * 2 - 4, RING_RADIUS * 2 - 4),
+		frame * CFrame.Angles(0, math.rad(90), 0),
+		RING_COLOR,
+		{ shape = Enum.PartType.Cylinder, transparency = 1, collide = false }
+	)
+	trigger.CanQuery = false
+
+	return { trigger = trigger, parts = parts, active = true }
+end
+
+local function buildRings(parent: Instance): { Ring }
+	local rings: { Ring } = {}
+
+	-- Three easy rings straight off the end of the runway.
+	for i = 1, 3 do
+		table.insert(rings, ring(parent, Vector3.new(500 + i * 170, 50 + i * 45, -130), Vector3.new(1, 0.2, 0).Unit))
+	end
+
+	-- A loop of rings around the airfield.
+	local count = 24
+	local function point(i: number): Vector3
+		local angle = (i / count) * math.pi * 2
+		local radius = 1000 + 300 * math.sin(angle * 3)
+		local height = 230 + 130 * math.sin(angle * 2 + 1)
+		return Vector3.new(math.cos(angle) * radius, height, math.sin(angle) * radius)
+	end
+	for i = 1, count do
+		local here = point(i)
+		local direction = (point(i + 0.05) - point(i - 0.05)).Unit
+		table.insert(rings, ring(parent, here, direction))
+	end
+
+	return rings
+end
+
+function WorldBuilder.build()
+	local map = Instance.new("Folder")
+	map.Name = "Map"
+
+	buildSky()
+	buildOcean(map)
+	local pads = buildAirfield(map)
+	local landings = buildIslands(map)
+
+	local ringFolder = Instance.new("Folder")
+	ringFolder.Name = "Rings"
+	ringFolder.Parent = map
+	local rings = buildRings(ringFolder)
+
+	map.Parent = Workspace
+
+	return {
+		pads = pads,
+		landings = landings,
+		rings = rings,
+	}
+end
+
+return WorldBuilder
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="5">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="6">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="Folder" referent="7">
+        <Properties>
+          <string name="Name">IslandFlyersClient</string>
+        </Properties>
+        <Item class="LocalScript" referent="8">
+          <Properties>
+            <string name="Name">FlightController</string>
+            <string name="Source"><![CDATA[-- Island Flyers: flight controls and HUD.
+-- While you sit in a pilot seat, this script flies the aircraft by steering two
+-- constraints on its root part (a LinearVelocity and an AlignOrientation).
+--
+-- Controls (same for both aircraft):
+--   Plane       W/S throttle, A/D turn, E climb, Q dive
+--   Helicopter  W/S forward/back, A/D turn, E up, Q down
+-- On phones the thumbstick replaces WASD and two on-screen buttons replace E/Q.
+-- Jump leaves the seat.
+
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local SPINNER_TAG = "IslandFlyersSpinner"
+
+local PLANE = {
+	maxSpeed = 190,
+	takeoffSpeed = 60,
+	acceleration = 45,
+	braking = 35,
+	throttleRate = 0.6, -- throttle change per second while W/S is held
+	turnRate = math.rad(55),
+	maxPitch = math.rad(40),
+	pitchRate = math.rad(70),
+	bank = math.rad(40),
+	rollRate = math.rad(90),
+	force = 300, -- acceleration the engine can deliver, in studs/s^2
+}
+
+local HELI = {
+	forwardSpeed = 95,
+	reverseSpeed = 40,
+	climbSpeed = 48,
+	acceleration = 70,
+	climbAcceleration = 110,
+	turnRate = math.rad(85),
+	tilt = math.rad(16),
+	bank = math.rad(12),
+	rollRate = math.rad(45),
+	force = 500,
+}
+
+local player = Players.LocalPlayer
+local rewardEvent = ReplicatedStorage:WaitForChild("IslandFlyersReward") :: RemoteEvent
+local respawnEvent = ReplicatedStorage:WaitForChild("IslandFlyersRespawn") :: RemoteEvent
+
+---------------------------------------------------------------------------
+-- HUD
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "IslandFlyersHud"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function label(name: string, size: UDim2, position: UDim2, anchor: Vector2): TextLabel
+	local text = Instance.new("TextLabel")
+	text.Name = name
+	text.Size = size
+	text.Position = position
+	text.AnchorPoint = anchor
+	text.BackgroundColor3 = Color3.fromRGB(16, 24, 36)
+	text.BackgroundTransparency = 0.35
+	text.TextColor3 = Color3.new(1, 1, 1)
+	text.Font = Enum.Font.GothamBold
+	text.TextScaled = true
+	text.Text = ""
+	text.Parent = gui
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = text
+	local padding = Instance.new("UIPadding")
+	padding.PaddingLeft = UDim.new(0, 10)
+	padding.PaddingRight = UDim.new(0, 10)
+	padding.PaddingTop = UDim.new(0, 5)
+	padding.PaddingBottom = UDim.new(0, 5)
+	padding.Parent = text
+	return text
+end
+
+local function button(name: string, text: string, size: UDim2, position: UDim2, anchor: Vector2): TextButton
+	local control = Instance.new("TextButton")
+	control.Name = name
+	control.Size = size
+	control.Position = position
+	control.AnchorPoint = anchor
+	control.BackgroundColor3 = Color3.fromRGB(16, 24, 36)
+	control.BackgroundTransparency = 0.3
+	control.TextColor3 = Color3.new(1, 1, 1)
+	control.Font = Enum.Font.GothamBold
+	control.TextScaled = true
+	control.Text = text
+	control.AutoButtonColor = true
+	control.Parent = gui
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 10)
+	corner.Parent = control
+	return control
+end
+
+local missionLabel = label("Mission", UDim2.new(0, 420, 0, 34), UDim2.new(0.5, 0, 0, 8), Vector2.new(0.5, 0))
+local gaugeLabel = label("Gauges", UDim2.new(0, 420, 0, 38), UDim2.new(0.5, 0, 1, -62), Vector2.new(0.5, 1))
+local hintLabel = label("Hint", UDim2.new(0, 520, 0, 30), UDim2.new(0.5, 0, 1, -22), Vector2.new(0.5, 1))
+local toastLabel = label("Toast", UDim2.new(0, 360, 0, 44), UDim2.new(0.5, 0, 0.22, 0), Vector2.new(0.5, 0.5))
+toastLabel.BackgroundTransparency = 1
+toastLabel.TextColor3 = Color3.fromRGB(255, 220, 80)
+toastLabel.TextStrokeTransparency = 0.2
+toastLabel.Visible = false
+
+local respawnButton = button(
+	"Respawn",
+	"Back to airfield",
+	UDim2.new(0, 150, 0, 30),
+	UDim2.new(0.5, 0, 0, 48),
+	Vector2.new(0.5, 0)
+)
+
+local upButton = button("Up", "UP", UDim2.new(0, 84, 0, 84), UDim2.new(1, -24, 1, -290), Vector2.new(1, 1))
+local downButton = button("Down", "DOWN", UDim2.new(0, 84, 0, 84), UDim2.new(1, -24, 1, -196), Vector2.new(1, 1))
+upButton.Visible = false
+downButton.Visible = false
+
+respawnButton.Activated:Connect(function()
+	respawnEvent:FireServer()
+end)
+
+local toastToken = 0
+local function toast(text: string)
+	toastToken += 1
+	local token = toastToken
+	toastLabel.Text = text
+	toastLabel.Visible = true
+	task.delay(2.2, function()
+		if token == toastToken then
+			toastLabel.Visible = false
+		end
+	end)
+end
+
+rewardEvent.OnClientEvent:Connect(function(amount: number, text: string)
+	if amount > 0 then
+		toast(text .. "  +" .. amount .. " coins")
+	else
+		toast(text)
+	end
+end)
+
+---------------------------------------------------------------------------
+-- Input: climb and descend. Steering and throttle come from the VehicleSeat,
+-- which already reads the keyboard, a gamepad stick and the phone thumbstick.
+
+local upHeld = false
+local downHeld = false
+
+local UP_KEYS = { [Enum.KeyCode.E] = true, [Enum.KeyCode.ButtonR1] = true }
+local DOWN_KEYS = { [Enum.KeyCode.Q] = true, [Enum.KeyCode.ButtonL1] = true }
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then
+		return
+	end
+	if UP_KEYS[input.KeyCode] then
+		upHeld = true
+	elseif DOWN_KEYS[input.KeyCode] then
+		downHeld = true
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if UP_KEYS[input.KeyCode] then
+		upHeld = false
+	elseif DOWN_KEYS[input.KeyCode] then
+		downHeld = false
+	end
+end)
+
+local function holdButton(control: TextButton, set: (boolean) -> ())
+	control.InputBegan:Connect(function(input)
+		if
+			input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1
+		then
+			set(true)
+		end
+	end)
+	control.InputEnded:Connect(function(input)
+		if
+			input.UserInputType == Enum.UserInputType.Touch
+			or input.UserInputType == Enum.UserInputType.MouseButton1
+		then
+			set(false)
+		end
+	end)
+end
+
+holdButton(upButton, function(held)
+	upHeld = held
+end)
+holdButton(downButton, function(held)
+	downHeld = held
+end)
+
+local function verticalInput(): number
+	return (if upHeld then 1 else 0) - (if downHeld then 1 else 0)
+end
+
+---------------------------------------------------------------------------
+-- Flying
+
+local function approach(current: number, target: number, step: number): number
+	if current < target then
+		return math.min(current + step, target)
+	end
+	return math.max(current - step, target)
+end
+
+local function flatten(direction: Vector3): Vector3
+	local flat = Vector3.new(direction.X, 0, direction.Z)
+	if flat.Magnitude < 0.001 then
+		return Vector3.new(0, 0, -1)
+	end
+	return flat.Unit
+end
+
+type Flight = {
+	kind: string,
+	seat: VehicleSeat,
+	root: BasePart,
+	drive: LinearVelocity,
+	steer: AlignOrientation,
+	heading: number,
+	pitch: number,
+	roll: number,
+	speed: number,
+	throttle: number,
+	climb: number,
+}
+
+local flight: Flight? = nil
+
+local function stopFlying()
+	local current = flight
+	flight = nil
+	if current then
+		current.drive.Enabled = false
+		current.steer.Enabled = false
+	end
+	upHeld = false
+	downHeld = false
+	upButton.Visible = false
+	downButton.Visible = false
+end
+
+local function startFlying(seat: VehicleSeat)
+	stopFlying()
+	local model = seat.Parent
+	if not model or not model:IsA("Model") then
+		return
+	end
+	local kind = model:GetAttribute("VehicleType")
+	local root = model.PrimaryPart
+	if type(kind) ~= "string" or not root then
+		return
+	end
+	local drive = root:FindFirstChild("Drive")
+	local steer = root:FindFirstChild("Steer")
+	if not drive or not drive:IsA("LinearVelocity") or not steer or not steer:IsA("AlignOrientation") then
+		return
+	end
+
+	local _, heading, _ = root.CFrame:ToOrientation()
+	local velocity = root.AssemblyLinearVelocity
+	local forwardSpeed = math.max(velocity:Dot(flatten(root.CFrame.LookVector)), 0)
+
+	local newFlight: Flight = {
+		kind = kind,
+		seat = seat,
+		root = root,
+		drive = drive,
+		steer = steer,
+		heading = heading,
+		pitch = 0,
+		roll = 0,
+		speed = forwardSpeed,
+		throttle = if kind == "Plane" then math.clamp(forwardSpeed / PLANE.maxSpeed, 0, 1) else 0,
+		climb = 0,
+	}
+
+	-- Point the constraints at where the aircraft already is before turning them on.
+	steer.CFrame = CFrame.fromOrientation(0, heading, 0)
+	drive.VectorVelocity = Vector3.zero
+	drive.MaxAxesForce = Vector3.zero
+	steer.Enabled = true
+	drive.Enabled = true
+
+	flight = newFlight
+	upButton.Visible = UserInputService.TouchEnabled
+	downButton.Visible = UserInputService.TouchEnabled
+end
+
+local function flyPlane(state: Flight, dt: number)
+	local seat = state.seat
+	local root = state.root
+	local mass = root.AssemblyMass
+
+	state.throttle = math.clamp(state.throttle + seat.ThrottleFloat * PLANE.throttleRate * dt, 0, 1)
+	local targetSpeed = state.throttle * PLANE.maxSpeed
+	local rate = if targetSpeed > state.speed then PLANE.acceleration else PLANE.braking
+	state.speed = approach(state.speed, targetSpeed, rate * dt)
+	-- Hitting something bleeds speed instead of pushing through it.
+	state.speed = math.min(state.speed, root.AssemblyLinearVelocity.Magnitude + 20)
+
+	local flying = state.speed >= PLANE.takeoffSpeed
+	local steerInput = seat.SteerFloat
+	local authority = math.clamp(state.speed / 30, 0, 1)
+	state.heading -= steerInput * PLANE.turnRate * authority * dt
+
+	local pitchTarget = if flying then verticalInput() * PLANE.maxPitch else 0
+	local rollTarget = if flying then -steerInput * PLANE.bank else 0
+	state.pitch = approach(state.pitch, pitchTarget, PLANE.pitchRate * dt)
+	state.roll = approach(state.roll, rollTarget, PLANE.rollRate * dt)
+
+	local attitude = CFrame.fromOrientation(state.pitch, state.heading, state.roll)
+	state.steer.CFrame = attitude
+
+	local push = PLANE.force * mass
+	if flying then
+		-- Fast enough for the wings to carry it: go where the nose points.
+		state.drive.MaxAxesForce = Vector3.new(push, push, push)
+		state.drive.VectorVelocity = attitude.LookVector * state.speed
+	else
+		-- Too slow to fly: roll along the ground, or fall if it is in the air.
+		state.drive.MaxAxesForce = Vector3.new(push, 0, push)
+		state.drive.VectorVelocity = flatten(attitude.LookVector) * state.speed
+	end
+end
+
+local function flyHelicopter(state: Flight, dt: number)
+	local seat = state.seat
+	local root = state.root
+	local mass = root.AssemblyMass
+
+	local steerInput = seat.SteerFloat
+	state.heading -= steerInput * HELI.turnRate * dt
+
+	local throttleInput = seat.ThrottleFloat
+	local targetSpeed = throttleInput * (if throttleInput >= 0 then HELI.forwardSpeed else HELI.reverseSpeed)
+	state.speed = approach(state.speed, targetSpeed, HELI.acceleration * dt)
+	state.climb = approach(state.climb, verticalInput() * HELI.climbSpeed, HELI.climbAcceleration * dt)
+
+	state.pitch = -(state.speed / HELI.forwardSpeed) * HELI.tilt
+	state.roll = approach(state.roll, -steerInput * HELI.bank, HELI.rollRate * dt)
+	state.steer.CFrame = CFrame.fromOrientation(state.pitch, state.heading, state.roll)
+
+	local forward = CFrame.fromOrientation(0, state.heading, 0).LookVector
+	local push = HELI.force * mass
+	state.drive.MaxAxesForce = Vector3.new(push, push, push)
+	state.drive.VectorVelocity = forward * state.speed + Vector3.new(0, state.climb, 0)
+end
+
+RunService.Heartbeat:Connect(function(dt)
+	local state = flight
+	if not state then
+		return
+	end
+	if not state.root.Parent or not state.seat.Parent then
+		stopFlying()
+		return
+	end
+	dt = math.min(dt, 0.1)
+	if state.kind == "Plane" then
+		flyPlane(state, dt)
+	else
+		flyHelicopter(state, dt)
+	end
+end)
+
+local function watchCharacter(character: Model)
+	local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+	humanoid.Seated:Connect(function(active, seat)
+		if active and seat and seat:IsA("VehicleSeat") and seat.Name == "PilotSeat" then
+			startFlying(seat)
+		else
+			stopFlying()
+		end
+	end)
+	humanoid.Died:Connect(stopFlying)
+end
+
+player.CharacterAdded:Connect(watchCharacter)
+player.CharacterRemoving:Connect(stopFlying)
+if player.Character then
+	task.spawn(watchCharacter, player.Character)
+end
+
+---------------------------------------------------------------------------
+-- Spinning propellers and rotors (looks only, done on every client).
+
+local baseC0: { [Weld]: CFrame } = setmetatable({}, { __mode = "k" }) :: any
+local spinAngle = 0
+
+RunService.RenderStepped:Connect(function(dt)
+	spinAngle = (spinAngle + dt) % 1000
+	for _, weld in CollectionService:GetTagged(SPINNER_TAG) do
+		if not weld:IsA("Weld") then
+			continue
+		end
+		local base = baseC0[weld]
+		if not base then
+			base = weld.C0
+			baseC0[weld] = base
+		end
+		local model = weld:FindFirstAncestorOfClass("Model")
+		if model and model:GetAttribute("EngineOn") then
+			local angle = spinAngle * ((weld:GetAttribute("Speed") :: number?) or 20)
+			local axis = weld:GetAttribute("Axis")
+			if axis == "X" then
+				weld.C0 = base * CFrame.Angles(angle, 0, 0)
+			elseif axis == "Y" then
+				weld.C0 = base * CFrame.Angles(0, angle, 0)
+			else
+				weld.C0 = base * CFrame.Angles(0, 0, angle)
+			end
+		end
+	end
+end)
+
+---------------------------------------------------------------------------
+-- HUD text
+
+local function round(value: number): number
+	return math.floor(value + 0.5)
+end
+
+local hudTimer = 0
+RunService.Heartbeat:Connect(function(dt)
+	hudTimer += dt
+	if hudTimer < 0.1 then
+		return
+	end
+	hudTimer = 0
+
+	local character = player.Character
+	local body = character and character.PrimaryPart
+	local name = Workspace:GetAttribute("DeliveryName")
+	local position = Workspace:GetAttribute("DeliveryPosition")
+	if body and type(name) == "string" and typeof(position) == "Vector3" then
+		local distance = round((position - body.Position).Magnitude)
+		missionLabel.Text = "Helicopter delivery: " .. name .. "  (" .. distance .. " studs)"
+	else
+		missionLabel.Text = "Island Flyers"
+	end
+
+	local state = flight
+	if not state then
+		gaugeLabel.Visible = false
+		hintLabel.Text = "Walk to a red or blue kiosk and spawn a plane or helicopter"
+		return
+	end
+
+	local speed = round(state.root.AssemblyLinearVelocity.Magnitude)
+	local altitude = math.max(round(state.root.Position.Y - 10), 0)
+	gaugeLabel.Visible = true
+	local touch = UserInputService.TouchEnabled
+	if state.kind == "Plane" then
+		gaugeLabel.Text = "SPEED " .. speed .. "   ALT " .. altitude .. "   THROTTLE " .. round(state.throttle * 100) .. "%"
+		if state.speed < PLANE.takeoffSpeed then
+			hintLabel.Text = if touch
+				then "Push the stick forward to speed up, then hold UP to take off"
+				else "Hold W to speed up, then E to take off.  A/D turn"
+		else
+			hintLabel.Text = if touch
+				then "Stick: throttle and turn.  UP / DOWN: climb and dive.  Jump: get out"
+				else "W/S throttle   A/D turn   E climb   Q dive   Space get out"
+		end
+	else
+		gaugeLabel.Text = "SPEED " .. speed .. "   ALT " .. altitude
+		hintLabel.Text = if touch
+			then "Stick: fly and turn.  UP / DOWN: rise and sink.  Jump: get out"
+			else "W/S forward/back   A/D turn   E up   Q down   Space get out"
+	end
+end)
+]]></string>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="9">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <bool name="NeedsPivotMigration">false</bool>
+      <bool name="StreamingEnabled">false</bool>
+    </Properties>
+  </Item>
+</roblox>
